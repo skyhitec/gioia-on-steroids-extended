@@ -35,3 +35,25 @@ pytest
 ```
 
 For full commands and step-by-step workflows, see **[ROADMAP.md](ROADMAP.md)**.
+
+---
+
+## Live Web UI Screenshots (Proof)
+
+### Overview Dashboard
+![Overview Dashboard](screenshots/01_overview.png)
+
+### 1. Multi-RQ Side-by-Side Comparison
+![Multi-RQ Comparison](screenshots/02_multi_rq_comparison.png)
+
+### 2. Paper Benchmark (Appendix B.5) & Memory Probes
+![Paper Benchmark and Memory Probes](screenshots/03_paper_benchmark_probes.png)
+
+### 3. Local ENT Anonymisation, Speaker Roles & Observation Notes
+![Data Prep and Anonymiser](screenshots/04_data_prep_anonymiser.png)
+
+### 4. Publication Data Structure Figure & Appendix Excel Preview
+![Data Structure Figure and Excel](screenshots/05_figure_and_excel.png)
+
+### 5. Faculty Web Review Screen (Buttons Instead of CLI)
+![Faculty Web Review Screen](screenshots/06_web_review_buttons.png)

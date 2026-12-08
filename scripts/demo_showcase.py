@@ -384,6 +384,7 @@ async function loadRev(){
 async function revAct(url,body){await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});await loadRev();}
 async function sendAns(){const v=document.getElementById('ansInput').value.trim();if(!v)return;document.getElementById('ansInput').value='';await revAct('/api/review/answer',{text:v});}
 runPrep();loadRev();
+const qtab=new URLSearchParams(location.search).get('tab');if(qtab)jump(qtab);
 </script></body></html>"""
 
 
