@@ -21,6 +21,8 @@ Open **http://127.0.0.1:8765** to see:
 4. **Publication Data Structure Figure (`.svg`) & Excel Export (`.xlsx`)**
 5. **Faculty Web Review Screen** (Approve / Reject / Answer / Resume / Next Stage buttons)
 
+![Overview Dashboard](screenshots/01_overview.png)
+
 ---
 
 ## Full Production Setup (Real Transcripts)
@@ -67,6 +69,8 @@ Open **http://127.0.0.1:8765** to see:
    qls sources
    ```
 
+![Local ENT Anonymisation and Data Prep](screenshots/04_data_prep_anonymiser.png)
+
 ---
 
 ### Priority 1: One Corpus, Several Research Questions Side-by-Side
@@ -94,6 +98,8 @@ The HTML report shows:
 - **Side-by-Side Data Structures**
 - **Agreement Metrics** (Jaccard, Rand, ARI, NMI, pairwise F1)
 
+![Multi-RQ Side-by-Side Comparison](screenshots/02_multi_rq_comparison.png)
+
 ---
 
 ### Priority 2: Paper Benchmark (Appendix B.5) & Memory Probes
@@ -109,6 +115,8 @@ The HTML report shows:
    qls evaluate rq_access --gold appendix_b5.yaml --judge lexical -o reports/eval.html
    # or use --judge claude for LLM-based semantic equivalence scoring
    ```
+
+![Paper Benchmark and Memory Probes](screenshots/03_paper_benchmark_probes.png)
 
 ---
 
@@ -132,6 +140,8 @@ The HTML report shows:
   qls site rq_access --paper-terms -o reports/rq_access-site.html
   ```
 
+![Data Structure Figure and Appendix Excel](screenshots/05_figure_and_excel.png)
+
 ---
 
 ### Priority 5: Faculty Web Review Screen
@@ -141,6 +151,8 @@ Instead of typing `qls respond r1 --approve CB-1`:
 qls serve rq_access --port 8765
 ```
 Open `http://127.0.0.1:8765` in a browser to review checkpoint questions, **Approve / Reject / Revise** codebook proposals and objects, send guidance, and move to the next stage with buttons.
+
+![Faculty Web Review Screen](screenshots/06_web_review_buttons.png)
 
 ---
 
