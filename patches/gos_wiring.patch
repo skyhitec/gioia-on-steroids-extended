@@ -1,0 +1,856 @@
+﻿diff --git a/pyproject.toml b/pyproject.toml
+index 6962566..cc0781e 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -14,6 +14,7 @@ dependencies = [
+     "pyyaml>=6.0",
+     "typedb-driver>=3.12",
+     "mcp>=1.10",
++    "openpyxl>=3.1",
+ ]
+ 
+ [project.optional-dependencies]
+diff --git a/qls/agent.py b/qls/agent.py
+index b23caa4..89047e5 100644
+--- a/qls/agent.py
++++ b/qls/agent.py
+@@ -47,8 +47,79 @@ def render(template: str, sources: list[str]) -> str:
+     return template.replace("{sources}", ", ".join(sources)).replace("{source}", sources[0] if sources else "")
+ 
+ 
++def _run_local_session(p: Project, run: str, sid: str, actor: str, task: str, prompt: str,
++                       model: str, base_url: str, env_srv: dict, log: Path, max_turns: int = 40) -> tuple[int, str, dict]:
++    """Run one session against an OpenAI-compatible local LLM endpoint (Ollama, vLLM, LM Studio) over MCP."""
++    import asyncio
++    import time
++    import urllib.request
++    from mcp import ClientSession, StdioServerParameters
++    from mcp.client.stdio import stdio_client
++
++    url = base_url.rstrip("/") + "/chat/completions"
++    t0 = time.monotonic()
++
++    async def _loop():
++        srv = StdioServerParameters(
++            command=sys.executable,
++            args=["-m", "qls", "mcp", "--project", str(p.root), "--run", run, "--actor", actor],
++            env={**os.environ, **env_srv},
++        )
++        async with stdio_client(srv) as (read, write):
++            async with ClientSession(read, write) as mcp_sess:
++                await mcp_sess.initialize()
++                tools_resp = await mcp_sess.list_tools()
++                oai_tools = [
++                    {
++                        "type": "function",
++                        "function": {
++                            "name": t.name,
++                            "description": t.description or t.name,
++                            "parameters": t.inputSchema or {"type": "object", "properties": {}},
++                        },
++                    }
++                    for t in tools_resp.tools
++                ]
++                messages: list[dict] = [{"role": "user", "content": prompt}]
++                turns = 0
++                final_text = ""
++                with open(log, "w", encoding="utf-8") as f:
++                    for turns in range(1, max_turns + 1):
++                        payload = json.dumps({"model": model, "messages": messages, "tools": oai_tools}).encode("utf-8")
++                        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
++                        with urllib.request.urlopen(req, timeout=300) as resp:
++                            body = json.loads(resp.read().decode("utf-8"))
++                        f.write(json.dumps({"type": "assistant", "turn": turns, "response": body}) + "\n")
++                        msg = body["choices"][0]["message"]
++                        messages.append(msg)
++                        tcalls = msg.get("tool_calls") or []
++                        if not tcalls:
++                            final_text = msg.get("content") or ""
++                            break
++                        for tc in tcalls:
++                            fn_name = tc["function"]["name"]
++                            raw_args = tc["function"].get("arguments") or "{}"
++                            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
++                            res = await mcp_sess.call_tool(fn_name, args)
++                            out_txt = "\n".join(getattr(c, "text", str(c)) for c in res.content)
++                            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_txt})
++                            f.write(json.dumps({"type": "tool_result", "tool": fn_name, "output": out_txt}) + "\n")
++                return turns, final_text
++
++    try:
++        turns, final_text = asyncio.run(_loop())
++        res = {"subtype": "success", "is_error": False, "num_turns": turns,
++               "duration_ms": int((time.monotonic() - t0) * 1000), "total_cost_usd": 0.0, "result": final_text}
++        return 0, model, res
++    except Exception as exc:
++        res = {"subtype": "error", "is_error": True, "num_turns": 0,
++               "duration_ms": int((time.monotonic() - t0) * 1000), "total_cost_usd": 0.0, "result": str(exc)}
++        return 1, model, res
++
++
+ def run_session(p: Project, run: str, task: str, sources: list[str] | None = None, actor: str = "agent:scholar-1",
+-                model: str = "opus", web: bool = False, timeout: int = 4 * 3600) -> dict:
++                model: str = "opus", web: bool = False, timeout: int = 4 * 3600,
++                harness: str = HARNESS, base_url: str | None = None) -> dict:
+     """Run one agent session to completion. Returns the session record."""
+     s = Session(p, run, "reviewer:launcher")
+     if task not in s.m.tasks:
+@@ -61,13 +132,21 @@ def run_session(p: Project, run: str, task: str, sources: list[str] | None = Non
+     log = p.root / "logs" / run / f"{sid}.jsonl"
+     log.parent.mkdir(parents=True, exist_ok=True)
+ 
+-    env_srv = {"QLS_SESSION": sid, "QLS_HARNESS": HARNESS, "QLS_TASK": task, "QLS_MODEL": model,
++    env_srv = {"QLS_SESSION": sid, "QLS_HARNESS": harness, "QLS_TASK": task, "QLS_MODEL": model,
+                **{k: os.environ[k] for k in ("QLS_TYPEDB", "QLS_TYPEDB_USER", "QLS_TYPEDB_PASSWORD") if k in os.environ}}
+     mcp = {"mcpServers": {"qls": {"command": sys.executable,
+                                   "args": ["-m", "qls", "mcp", "--project", str(p.root), "--run", run, "--actor", actor],
+                                   "env": env_srv}}}
+     (work / ".mcp.json").write_text(json.dumps(mcp, indent=1))
+ 
++    if harness == "local":
++        endpoint = base_url or os.environ.get("QLS_LOCAL_LLM_URL") or p.cfg("agent", "base_url", "http://localhost:11434/v1")
++        config = {"base_url": endpoint, "sources": sources, "cwd": str(work), "method_hash": s.run["method_hash"]}
++        p.ledger.start_session(sid, run, actor, task, s.stage(), prompt, harness, model, config, str(log.relative_to(p.root)))
++        code, actual_model, result = _run_local_session(p, run, sid, actor, task, prompt, model, endpoint, env_srv, log)
++        p.ledger.end_session(sid, code, actual_model)
++        return {"session": sid, "task": task, "sources": sources, "exit": code, "model": actual_model, "log": str(log), **result}
++
+     tools = "WebSearch,WebFetch" if web else ""
+     claude = claude_binary(p)
+     cmd = [claude, "-p", "--model", model, "--tools", tools, "--strict-mcp-config", "--mcp-config", str(work / ".mcp.json"),
+@@ -154,7 +233,7 @@ def schedule(stage: dict) -> dict:
+ 
+ def pipeline(p: Project, run: str, calibration: int | None = None, seed: int = 1, batch: int = 0,
+              actor: str = "agent:scholar-1", policy: str = "auto:approve-all", model: str = "opus",
+-             until: str | None = None, say=print) -> None:
++             until: str | None = None, say=print, harness: str = HARNESS, base_url: str | None = None) -> None:
+     """Run the method's stages from wherever the run is, with the AI-only policy at every checkpoint.
+     calibration: k interviews for a calibration stage (required if the method has one).
+     batch: n interviews per batch in per-interview stages (0 = no batches: one review after all)."""
+@@ -170,7 +249,7 @@ def pipeline(p: Project, run: str, calibration: int | None = None, seed: int = 1
+ 
+     def session(task, srcs=None):
+         say(f"[{now()}] session {task} {' '.join(srcs or [])}")
+-        r = run_session(p, run, task, srcs, actor, model)
++        r = run_session(p, run, task, srcs, actor, model, harness=harness, base_url=base_url)
+         say(f"[{now()}]   exit {r['exit']}, {r.get('num_turns')} turns, {round((r.get('duration_ms') or 0) / 60000)} min, "
+             f"model {r.get('model')}, cost {r.get('total_cost_usd')}")
+         if r["exit"] != 0 or r.get("is_error"):
+diff --git a/qls/cli.py b/qls/cli.py
+index a79590c..6489fb0 100644
+--- a/qls/cli.py
++++ b/qls/cli.py
+@@ -115,11 +115,41 @@ def cmd_doctor(a):
+ 
+ 
+ def cmd_ingest(a):
++    from .anonymize import load_anon_spec
++
+     p = _p(a)
++    repl, hosps = load_anon_spec(a.anon_map)
++    hosps = list(hosps) + list(a.hospital or [])
++    for f in a.files:
++        r = p.ingest(
++            f,
++            a.id if len(a.files) == 1 else None,
++            a.participant,
++            a.interviewer,
++            source_type=a.source_type,
++            anonymize=a.anonymize,
++            anon_replacements=repl,
++            anon_hospitals=hosps,
++        )
++        roles = ", ".join(f"{k}={v}" for k, v in r["speakers"].items()) or r["source_type"]
++        red = f", anonymized {r['redactions']} entities" if r.get("redactions") else ""
++        print(f"{r['id']} v{r['version']} [{r['source_type']}]: {r['segments']} segments, {r['turns']} turns ({r['parser']}; {roles}{red})")
++
++
++def cmd_anonymize(a):
++    from .anonymize import Anonymizer, load_anon_spec
++
++    repl, hosps = load_anon_spec(a.anon_map)
++    hosps = list(hosps) + list(a.hospital or [])
++    anon = Anonymizer(replacements=repl, hospitals=hosps)
++    out_dir = Path(a.output_dir)
++    out_dir.mkdir(parents=True, exist_ok=True)
+     for f in a.files:
+-        r = p.ingest(f, a.id if len(a.files) == 1 else None, a.participant, a.interviewer)
+-        roles = ", ".join(f"{k}={v}" for k, v in r["speakers"].items())
+-        print(f"{r['id']} v{r['version']}: {r['segments']} informant segments, {r['turns']} turns ({r['parser']}); {roles}")
++        src = Path(f)
++        txt, used = anon.anonymize(src.read_text(encoding="utf-8", errors="replace"))
++        dst = out_dir / src.name
++        dst.write_text(txt, encoding="utf-8")
++        print(f"{src.name} -> {dst} ({len(used)} redactions)")
+ 
+ 
+ def cmd_sources(a):
+@@ -258,7 +288,8 @@ def cmd_stage(a):
+ def cmd_agent(a):
+     from .agent import run_session
+ 
+-    _out(run_session(_p(a), a.run, a.task, a.sources, a.actor or "agent:scholar-1", a.model, a.web))
++    _out(run_session(_p(a), a.run, a.task, a.sources, a.actor or "agent:scholar-1", a.model, a.web,
++                     harness=a.harness, base_url=a.base_url))
+ 
+ 
+ def cmd_pipeline(a):
+@@ -267,7 +298,7 @@ def cmd_pipeline(a):
+     if not a.auto:
+         raise QlsError("pipeline runs every stage with the AI-only policy; pass --auto. For human review, use `qls agent` per task.")
+     pipeline(_p(a), a.run, a.calibration, a.seed, a.batch, a.actor or "agent:scholar-1", model=a.model, until=a.until,
+-             say=lambda m: print(m, flush=True))
++             say=lambda m: print(m, flush=True), harness=a.harness, base_url=a.base_url)
+ 
+ 
+ def cmd_sessions(a):
+@@ -327,10 +358,21 @@ def cmd_tools(a):
+ # -- results --------------------------------------------------------------------
+ 
+ def cmd_report(a):
++    from .exports import to_excel
+     from .report import build, to_html, to_markdown
+ 
++    p = _p(a)
+     rep = build(_s(a, a.run, "reviewer:report"))
+-    txt = to_html(rep) if a.format == "html" else to_markdown(rep)
++    paper_terms = a.paper_terms or bool(p.cfg("labels", "paper_terms", False))
++    level_names = a.level_names or p.config.get("labels")
++    if a.format == "xlsx":
++        out = Path(a.output or f"reports/{a.run}.xlsx")
++        to_excel(rep, out, paper_terms=paper_terms, level_names=level_names)
++        print(f"wrote {out}")
++        return
++    txt = (to_html(rep, paper_terms=paper_terms, level_names=level_names)
++           if a.format == "html"
++           else to_markdown(rep, paper_terms=paper_terms, level_names=level_names))
+     if a.output:
+         Path(a.output).parent.mkdir(parents=True, exist_ok=True)
+         Path(a.output).write_text(txt, encoding="utf-8")
+@@ -339,6 +381,88 @@ def cmd_report(a):
+         print(txt)
+ 
+ 
++def cmd_figure(a):
++    from .exports import write_figure
++    from .report import build
++
++    p = _p(a)
++    rep = build(_s(a, a.run, "reviewer:figure"))
++    paper_terms = a.paper_terms or bool(p.cfg("labels", "paper_terms", False))
++    level_names = a.level_names or p.config.get("labels")
++    out = write_figure(rep, a.output or f"reports/{a.run}-figure.svg", paper_terms=paper_terms, level_names=level_names)
++    print(f"wrote {out}")
++
++
++def cmd_export(a):
++    from .exports import export_qdpx
++
++    p = _p(a)
++    out = export_qdpx(p, a.run, a.output or f"reports/{a.run}.qdpx",
++                      paper_terms=a.paper_terms, level_names=a.level_names or p.config.get("labels"))
++    print(f"wrote {out}")
++
++
++def cmd_multi(a):
++    from .multi import compare_runs, comparison_to_html, load_questions, run_multi
++
++    p = _p(a)
++    qs = load_questions(a.questions, a.question)
++    run_ids = run_multi(
++        p, qs, prefix=a.prefix, method=a.method, sources=a.sources,
++        execute=a.run_pipeline, calibration=a.calibration, batch=a.batch, seed=a.seed, model=a.model,
++        say=lambda m: print(m, flush=True),
++    )
++    if a.run_pipeline:
++        data = compare_runs(p, run_ids, paper_terms=a.paper_terms, level_names=a.level_names or p.config.get("labels"))
++        out = Path(a.output or f"reports/{a.prefix}-comparison.html")
++        out.parent.mkdir(parents=True, exist_ok=True)
++        out.write_text(comparison_to_html(data), encoding="utf-8")
++        print(f"wrote {out}")
++
++
++def cmd_compare_runs(a):
++    from .multi import compare_runs, comparison_to_html
++
++    p = _p(a)
++    data = compare_runs(p, a.runs, paper_terms=a.paper_terms, level_names=a.level_names or p.config.get("labels"))
++    if a.json:
++        _out(data)
++        return
++    out = Path(a.output or f"reports/{'-vs-'.join(a.runs)}.html")
++    out.parent.mkdir(parents=True, exist_ok=True)
++    out.write_text(comparison_to_html(data), encoding="utf-8")
++    print(f"wrote {out}")
++
++
++def cmd_probe(a):
++    from .probes import run_probes
++
++    p = _p(a)
++    res = run_probes(p, a.citation, run=a.run, model=a.model, dry_run=a.dry_run)
++    for k, path in res.items():
++        print(f"wrote {k}: {path}")
++
++
++def cmd_evaluate(a):
++    from .benchmark import benchmark_to_html, evaluate_run
++
++    res = evaluate_run(_p(a), a.run, a.gold, judge=a.judge)
++    if a.json:
++        _out(res)
++        return
++    out = Path(a.output or f"reports/{a.run}-eval.html")
++    out.parent.mkdir(parents=True, exist_ok=True)
++    out.write_text(benchmark_to_html(res), encoding="utf-8")
++    print(f"wrote {out}")
++
++
++def cmd_serve(a):
++    from .web import serve
++
++    print(f"Review screen for {a.run} at http://{a.host}:{a.port}")
++    serve(_p(a), a.run, host=a.host, port=a.port, actor=a.actor)
++
++
+ def cmd_compare(a):
+     from .analysis import compare_groups, segment_groups
+ 
+@@ -366,7 +490,8 @@ def cmd_compare(a):
+ def cmd_site(a):
+     from .site import write
+ 
+-    out = write(_p(a), a.run, a.output or f"reports/{a.run}-site.html", a.keep_names)
++    out = write(_p(a), a.run, a.output or f"reports/{a.run}-site.html", a.keep_names,
++                paper_terms=a.paper_terms, level_names=a.level_names)
+     print(f"wrote {out} ({out.stat().st_size // 1024} KB)")
+ 
+ 
+@@ -415,6 +540,16 @@ def build_parser() -> argparse.ArgumentParser:
+     sp.add_argument("--id")
+     sp.add_argument("--participant")
+     sp.add_argument("--interviewer", action="append", help="extra interviewer speaker label")
++    sp.add_argument("--type", dest="source_type", choices=["interview", "observation"], default="interview",
++                    help="source type: interview transcript or researcher observation notes")
++    sp.add_argument("--anonymize", action="store_true", help="anonymize names/hospitals/PII locally before storing")
++    sp.add_argument("--anon-map", help="YAML/JSON file of custom replacements / hospitals / people")
++    sp.add_argument("--hospital", action="append", help="hospital/clinic name to anonymize")
++    sp = add("anonymize", cmd_anonymize, help="anonymize raw transcript files locally before ingestion")
++    sp.add_argument("files", nargs="+")
++    sp.add_argument("--anon-map", help="YAML/JSON file of custom replacements / hospitals / people")
++    sp.add_argument("--hospital", action="append", help="hospital/clinic name to anonymize")
++    sp.add_argument("-o", "--output-dir", default="anonymized", help="output directory")
+     add("sources", cmd_sources, help="list sources")
+ 
+     run = sub.add_parser("run", help="create, fork, replay, drop runs").add_subparsers(dest="sub", required=True)
+@@ -474,6 +609,8 @@ def build_parser() -> argparse.ArgumentParser:
+     sp.add_argument("--actor")
+     sp.add_argument("--model", default="opus")
+     sp.add_argument("--web", action="store_true", help="allow web search/fetch (off by default)")
++    sp.add_argument("--harness", choices=["claude-code", "local"], default="claude-code")
++    sp.add_argument("--base-url", help="OpenAI-compatible endpoint for --harness local (e.g. http://localhost:11434/v1)")
+     sp = add("pipeline", cmd_pipeline, help="run all stages with the AI-only policy")
+     sp.add_argument("run")
+     sp.add_argument("--auto", action="store_true")
+@@ -483,6 +620,8 @@ def build_parser() -> argparse.ArgumentParser:
+     sp.add_argument("--until", help="stop when the run reaches this stage")
+     sp.add_argument("--actor")
+     sp.add_argument("--model", default="opus")
++    sp.add_argument("--harness", choices=["claude-code", "local"], default="claude-code")
++    sp.add_argument("--base-url", help="OpenAI-compatible endpoint for --harness local")
+     sp = add("sessions", cmd_sessions, help="agent sessions of a run")
+     sp.add_argument("run")
+     sp = add("provenance", cmd_provenance, help="events with their metadata, and what agents read")
+@@ -509,16 +648,67 @@ def build_parser() -> argparse.ArgumentParser:
+ 
+     sp = add("report", cmd_report, help="readable report of a run")
+     sp.add_argument("run")
+-    sp.add_argument("--format", choices=["md", "html"], default="md")
++    sp.add_argument("--format", choices=["md", "html", "xlsx"], default="md")
++    sp.add_argument("-o", "--output")
++    sp.add_argument("--paper-terms", action="store_true", help="rename levels to codes / categories / themes")
++    sp.add_argument("--level-names", help="custom level names (e.g. code,category,theme)")
++    sp = add("figure", cmd_figure, help="export Gioia data-structure diagram (.svg or .png)")
++    sp.add_argument("run")
++    sp.add_argument("-o", "--output")
++    sp.add_argument("--paper-terms", action="store_true", help="rename levels to codes / categories / themes")
++    sp.add_argument("--level-names", help="custom level names (e.g. code,category,theme)")
++    sp = add("export", cmd_export, help="export coding archive (REFI-QDA .qdpx for MAXQDA)")
++    sp.add_argument("run")
++    sp.add_argument("--format", choices=["qdpx"], default="qdpx")
+     sp.add_argument("-o", "--output")
++    sp.add_argument("--paper-terms", action="store_true")
++    sp.add_argument("--level-names")
+     sp = add("compare", cmd_compare, help="agreement between two runs")
+     sp.add_argument("a")
+     sp.add_argument("b")
+     sp.add_argument("--json", action="store_true")
++    sp = add("multi", cmd_multi, help="run one corpus across multiple research questions and compare")
++    sp.add_argument("--questions", help="YAML/JSON file with research questions")
++    sp.add_argument("--question", action="append", help="research question (repeat for multiple)")
++    sp.add_argument("--prefix", default="rq")
++    sp.add_argument("--method")
++    sp.add_argument("--sources", nargs="+")
++    sp.add_argument("--run", dest="run_pipeline", action="store_true", help="also execute pipeline for each RQ")
++    sp.add_argument("--calibration", type=int)
++    sp.add_argument("--batch", type=int, default=0)
++    sp.add_argument("--seed", type=int, default=1)
++    sp.add_argument("--model", default="opus")
++    sp.add_argument("-o", "--output")
++    sp.add_argument("--paper-terms", action="store_true")
++    sp.add_argument("--level-names")
++    sp = add("compare-runs", cmd_compare_runs, help="side-by-side HTML/JSON comparison across 2+ runs")
++    sp.add_argument("runs", nargs="+")
++    sp.add_argument("-o", "--output")
++    sp.add_argument("--json", action="store_true")
++    sp.add_argument("--paper-terms", action="store_true")
++    sp.add_argument("--level-names")
++    sp = add("probe", cmd_probe, help="run recall & brief-only prior probes before analysis")
++    sp.add_argument("--citation", required=True, help="e.g. 'Kumar et al. 2021'")
++    sp.add_argument("--run")
++    sp.add_argument("--model", default="opus")
++    sp.add_argument("--dry-run", action="store_true", help="write prompt templates without calling Claude")
++    sp = add("evaluate", cmd_evaluate, help="score a run against a published paper Appendix (e.g. Appendix B.5)")
++    sp.add_argument("run")
++    sp.add_argument("--gold", required=True, help="YAML/JSON file with reference quote -> code -> category -> theme")
++    sp.add_argument("--judge", choices=["lexical", "claude"], default="lexical")
++    sp.add_argument("-o", "--output")
++    sp.add_argument("--json", action="store_true")
++    sp = add("serve", cmd_serve, help="start web review screen for researchers (buttons instead of CLI)")
++    sp.add_argument("run")
++    sp.add_argument("--host", default="127.0.0.1")
++    sp.add_argument("--port", type=int, default=8765)
++    sp.add_argument("--actor", help="human:NAME")
+     sp = add("site", cmd_site, help="one-file website of a run: structure, steps, interviews, instructions, log")
+     sp.add_argument("run")
+     sp.add_argument("-o", "--output")
+     sp.add_argument("--keep-names", action="store_true", help="do not black out interviewee names")
++    sp.add_argument("--paper-terms", action="store_true", help="rename levels to codes / categories / themes")
++    sp.add_argument("--level-names", help="custom level names (e.g. code,category,theme)")
+     sp = add("query", cmd_query, help="read-only TypeQL")
+     sp.add_argument("run")
+     sp.add_argument("typeql")
+diff --git a/qls/ingest.py b/qls/ingest.py
+index bbfae61..929d0ea 100644
+--- a/qls/ingest.py
++++ b/qls/ingest.py
+@@ -19,7 +19,9 @@ from pathlib import Path
+ from .util import QlsError, now, sha256_bytes
+ 
+ TEXT_SUFFIXES = {".txt", ".md", ".markdown", ".srt", ".vtt"}
++SOURCE_TYPES = ("interview", "observation")
+ INTERVIEWER_HINT = re.compile(r"interview|haastattel|moderator|researcher|tutkija|fasilit", re.I)
++_EXACT_INTERVIEWER = re.compile(r"^me$", re.I)
+ 
+ _TS = r"\[?\(?\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\)?\]?"
+ _TIMESTAMP_PREFIX = re.compile(rf"^\s*{_TS}\s*(?:-->\s*{_TS})?\s*")
+@@ -208,7 +210,10 @@ def assign_roles(turns: list[tuple[str | None, str]], interviewer_labels: list[s
+     if not labels:
+         return {}
+     wanted = {x.lower() for x in interviewer_labels}
+-    roles = {s: ("interviewer" if s.lower() in wanted or INTERVIEWER_HINT.search(s) else "informant") for s in set(labels)}
++    roles = {
++        s: ("interviewer" if s.lower() in wanted or INTERVIEWER_HINT.search(s) or _EXACT_INTERVIEWER.match(s) else "informant")
++        for s in set(labels)
++    }
+     if "interviewer" not in roles.values() and len(roles) >= 2:
+         names = list(roles)
+         # 1. explicit: "... I am interviewing Lindqvist" / "interview with Lindqvist"
+@@ -257,8 +262,37 @@ def _split_long(text: str, max_chars: int) -> list[str]:
+     return [c for c in chunks if c]
+ 
+ 
+-def build_document(doc_id: str, text: str, interviewer_labels: list[str], max_segment_chars: int) -> dict:
++def build_document(doc_id: str, text: str, interviewer_labels: list[str], max_segment_chars: int,
++                   source_type: str = "interview") -> dict:
++    if source_type not in SOURCE_TYPES:
++        raise QlsError(f"Unknown source_type {source_type!r}; expected one of {', '.join(SOURCE_TYPES)}.")
+     turns_raw = parse_turns(text)
++    if source_type == "observation":
++        turns, segments = [], []
++        section = None
++        for i, (spk, body) in enumerate(turns_raw, start=1):
++            tid = f"{doc_id}:t{i:03d}"
++            if spk == SECTION:
++                section = body
++                turns.append({"id": tid, "speaker": "section", "role": "meta", "text": body})
++                continue
++            speaker = spk or "Observation"
++            turns.append({"id": tid, "speaker": speaker, "role": "observation", "text": body})
++            for chunk in _split_long(body, max_segment_chars):
++                segments.append({
++                    "id": f"{doc_id}:s{len(segments) + 1:03d}",
++                    "turn": tid,
++                    "role": "observation",
++                    "source_type": "observation",
++                    "speaker": speaker,
++                    "text": chunk,
++                    "question": None,
++                    "question_turn": None,
++                    "question_gap": 0,
++                    "section": section,
++                })
++        return {"speakers": {}, "source_type": "observation", "turns": turns, "segments": segments}
++
+     roles = assign_roles(turns_raw, interviewer_labels)
+     turns, segments = [], []
+     last_q, section, gap = None, None, 0
+@@ -280,6 +314,8 @@ def build_document(doc_id: str, text: str, interviewer_labels: list[str], max_se
+             segments.append({
+                 "id": f"{doc_id}:s{len(segments) + 1:03d}",
+                 "turn": tid,
++                "role": "informant",
++                "source_type": "interview",
+                 "speaker": spk or "informant",
+                 "text": chunk,
+                 "question": last_q["text"] if last_q else None,
+@@ -289,7 +325,7 @@ def build_document(doc_id: str, text: str, interviewer_labels: list[str], max_se
+                 "section": section,
+             })
+             gap += 1
+-    return {"speakers": roles, "turns": turns, "segments": segments}
++    return {"speakers": roles, "source_type": "interview", "turns": turns, "segments": segments}
+ 
+ 
+ def safe_id(stem: str) -> str:
+diff --git a/qls/project.py b/qls/project.py
+index 747eb9c..eee3ceb 100644
+--- a/qls/project.py
++++ b/qls/project.py
+@@ -39,7 +39,7 @@ name = "{name}"
+ database_prefix = "{prefix}"
+ 
+ [transcripts]
+-interviewer_labels = ["I", "Q", "H", "Interviewer", "Haastattelija", "Moderator"]
++interviewer_labels = ["I", "Q", "H", "Me", "Interviewer", "Haastattelija", "Moderator"]
+ max_segment_chars = 2000
+ """
+ 
+@@ -121,7 +121,12 @@ class Project:
+     # -- ingestion --------------------------------------------------------------
+ 
+     def ingest(self, path: str | Path, source_id: str | None = None, participant: str | None = None,
+-               interviewer: list[str] | None = None, title: str | None = None) -> dict:
++               interviewer: list[str] | None = None, title: str | None = None,
++               source_type: str = "interview", anonymize: bool = False,
++               anon_replacements: dict[str, str] | None = None,
++               anon_hospitals: list[str] | None = None) -> dict:
++        from .anonymize import Anonymizer, save_map
++
+         path = Path(path)
+         if not path.exists():
+             raise QlsError(f"File not found: {path}")
+@@ -134,19 +139,25 @@ class Project:
+             text, parser = read_text(path)
+             cache.write_text(text, encoding="utf-8")
+             meta_f.write_text(json.dumps({"source_sha256": sha256_bytes(raw), "parser": parser}))
++        anon_used: dict[str, str] = {}
++        if anonymize:
++            text, anon_used = Anonymizer(replacements=anon_replacements, hospitals=anon_hospitals).anonymize(text)
++            save_map(self.root, sid, anon_used)
+         labels = list(self.cfg("transcripts", "interviewer_labels", [])) + list(interviewer or [])
+-        doc = build_document(sid, text, labels, int(self.cfg("transcripts", "max_segment_chars", 2000)))
++        doc = build_document(sid, text, labels, int(self.cfg("transcripts", "max_segment_chars", 2000)),
++                             source_type=source_type)
+         if not doc["segments"]:
+-            raise QlsError(f"{path.name}: no informant text found; check speaker labels (--interviewer).")
++            raise QlsError(f"{path.name}: no quotable text found; check speaker labels (--interviewer) or --type.")
+         canonical, units = canonical_text(doc)
+         dest = self.root / "sources" / path.name
+         if dest.resolve() != path.resolve():
+             shutil.copy2(path, dest)
+         meta = {"participant": participant or sid, "file": f"sources/{path.name}", "file_sha256": sha256_bytes(raw),
+-                "parser": parser, "speakers": doc["speakers"]}
++                "parser": parser, "speakers": doc["speakers"], "source_type": source_type,
++                "anonymized": anonymize, "redactions": len(anon_used)}
+         version = self.ledger.add_source(sid, canonical, units, title or path.stem, meta)
+         return {"id": sid, "version": version, "turns": len(doc["turns"]), "segments": len(doc["segments"]),
+-                "speakers": doc["speakers"], "parser": parser}
++                "speakers": doc["speakers"], "source_type": source_type, "redactions": len(anon_used), "parser": parser}
+ 
+     # -- runs -------------------------------------------------------------------
+ 
+@@ -274,7 +285,8 @@ def canonical_text(doc: dict) -> tuple[str, list[dict]]:
+         if i < 0:
+             raise QlsError(f"segment {s['id']} is not a slice of its turn")
+         cursor[s["turn"]] = i + len(s["text"])
+-        units.append({"id": s["id"], "kind": "segment", "role": "informant", "speaker": s["speaker"], "turn": s["turn"],
++        units.append({"id": s["id"], "kind": "segment", "role": s.get("role", "informant"),
++                      "source_type": s.get("source_type", "interview"), "speaker": s["speaker"], "turn": s["turn"],
+                       "start": base + i, "end": base + i + len(s["text"]), "question": s.get("question"),
+                       "question_turn": s.get("question_turn"), "question_gap": s.get("question_gap", 0),
+                       "section": s.get("section")})
+diff --git a/qls/report.py b/qls/report.py
+index 2789f3b..5633f74 100644
+--- a/qls/report.py
++++ b/qls/report.py
+@@ -12,6 +12,7 @@ from __future__ import annotations
+ import html
+ from collections import Counter
+ 
++from .labels import parse_level_names
+ from .session import Session, _num
+ 
+ DECISIONS = {"merge", "withdraw", "reject", "revise", "remove_from_group", "approve", "answer", "checkpoint", "resume"}
+@@ -89,8 +90,10 @@ def what(e: dict) -> str:
+     return ""
+ 
+ 
+-def to_markdown(rep: dict) -> str:
++def to_markdown(rep: dict, paper_terms: bool = False, level_names: str | dict | None = None) -> str:
+     L = rep["levels"]
++    lbls = parse_level_names(level_names, L, paper_terms=paper_terms)
++    lname = lambda x: lbls.get(x, (x, x + "s"))[0]
+     it = rep["intent"]
+     out = [f"# Run `{rep['run']}`", "",
+            f"**Research question.** {it.get('research_question')}  ",
+@@ -99,20 +102,21 @@ def to_markdown(rep: dict) -> str:
+            + (f", forked from `{rep['parent']}` at #{rep['fork_at']}" if rep["parent"] else "") + ".  ",
+            "Objects: " + ", ".join(f"{k} {v}" for k, v in rep["counts"].items()) + ".  ",
+            "Actors: " + ", ".join(f"`{k}` {v}" for k, v in rep["actors"].items()) + ".", "",
+-           "## Data structure", "", "| " + " | ".join(x.capitalize() for x in L) + " |", "|" + "---|" * len(L)]
++           "## Data structure", "", "| " + " | ".join(lname(x).capitalize() for x in L) + " |", "|" + "---|" * len(L)]
+     for top in rep["tree"]:
+         out += ["| " + " | ".join(_c(c) for c in reversed(row)) + " |" for row in _rows(top, len(L))]
+     for lvl, ns in rep["unplaced"].items():
+         if ns:
+-            out += ["", f"Not yet placed ({lvl}): " + ", ".join(f"{n['id']} {n['label']}" for n in ns)]
++            out += ["", f"Not yet placed ({lname(lvl)}): " + ", ".join(f"{n['id']} {n['label']}" for n in ns)]
+     for top in rep["tree"]:
+         for a in top.get("answers") or []:
+             out.append(f"\n{top['id']} answers the question: {a}")
+-    out += ["", "## Claims and evidence", "", f"| {L[0].capitalize()} | Quote | Source | Why this quote | Words |", "|---|---|---|---|---|"]
++    out += ["", "## Claims and evidence", "", f"| {lname(L[0]).capitalize()} | Quote | Source | Why this quote | Words |", "|---|---|---|---|---|"]
+     leaves = [x for t in rep["tree"] for x in _leaves(t)] + [x for ns in rep["unplaced"].values() for n in ns for x in _leaves(n)]
+     for c in leaves:
+         for q in c["quotes"]:
+-            out.append(f"| {c['id']} {_c(c['label'])} | {q['quote']} | {q['source']} | {_c(q['reason'])} | “{_c(q['text'])}” |")
++            src_tag = f"{q['source']} [observation]" if q.get("source_type") == "observation" else q["source"]
++            out.append(f"| {c['id']} {_c(c['label'])} | {q['quote']} | {src_tag} | {_c(q['reason'])} | “{_c(q['text'])}” |")
+     out += ["", "## Codebook", ""] + [f"- **{e['id']} {e['label']}** ({e['status']}{', v' + str(e['version']) if e.get('version') else ''}): "
+                                       f"{_c(e['definition'])}" + (f" Use when: {_c(e['use_when'])}." if e.get("use_when") else "")
+                                       + (f" Not when: {_c(e['not_when'])}." if e.get("not_when") else "") for e in rep["codebook"]]
+@@ -138,8 +142,10 @@ details summary{cursor:pointer}blockquote{margin:4px 0 4px 8px;padding-left:8px;
+ """
+ 
+ 
+-def to_html(rep: dict) -> str:
++def to_html(rep: dict, paper_terms: bool = False, level_names: str | dict | None = None) -> str:
+     e = html.escape
++    lbls = parse_level_names(level_names, rep["levels"], paper_terms=paper_terms)
++    lname = lambda x: lbls.get(x, (x, x + "s"))[0]
+ 
+     def box(n, cls):
+         d = f"<div class=mut>{e(n.get('description') or '')}</div>" if n.get("description") else ""
+@@ -147,8 +153,12 @@ def to_html(rep: dict) -> str:
+         return f"<div class='box {cls}'><b>{e(n['id'])}</b> {e(n['label'] or '')}{d}{ans}</div>"
+ 
+     def leaf(n):
+-        qs = "".join(f"<blockquote>“{e(q['text'] or '')}”<br><span class=mut>{e(q['quote'])} · {e(q['source'] or '')} · {e(q['reason'] or '')}</span></blockquote>"
+-                     for q in n["quotes"])
++        qs = "".join(
++            f"<blockquote>“{e(q['text'] or '')}”<br><span class=mut>{e(q['quote'])} · {e(q['source'] or '')}"
++            + (" [Observation]" if q.get("source_type") == "observation" else "")
++            + f" · {e(q['reason'] or '')}</span></blockquote>"
++            for q in n["quotes"]
++        )
+         return f"<details class='box l2'><summary><b>{e(n['id'])}</b> {e(n['label'] or '')}</summary>{qs}</details>"
+ 
+     def mid(n):
+@@ -159,16 +169,17 @@ def to_html(rep: dict) -> str:
+         for d in rep["tree"]:
+             rows.append(f"<div class=row><div class=sub>{''.join(mid(t) for t in d['children'])}</div>{box(d, 'l0')}</div>")
+         for t in rep["unplaced"].get(rep["levels"][1], []):
+-            rows.append(f"<div class=row><div class=sub>{mid(t)}</div><div class='box mut'>(no {e(rep['levels'][2])} yet)</div></div>")
++            rows.append(f"<div class=row><div class=sub>{mid(t)}</div><div class='box mut'>(no {e(lname(rep['levels'][2]))} yet)</div></div>")
+     it = rep["intent"]
+     body = [f"<h1>Run {e(rep['run'])}</h1>",
+             f"<p><b>Research question.</b> {e(it.get('research_question') or '')}<br><b>Method.</b> {e(rep['method'])}</p>",
+             f"<p class=mut>Status <b>{e(rep['status'])}</b>, {rep['events']} events, state <code>{e(rep['state_hash'][:19])}…</code></p>"]
+     if rows:
+-        body.append(f"<h2>Data structure</h2><p class=mut>{e(' · '.join(rep['levels']))}, left to right; open a {e(rep['levels'][0])} to see its quotes.</p><div class=ds>{''.join(rows)}</div>")
++        disp_levels = [lname(x) for x in rep["levels"]]
++        body.append(f"<h2>Data structure</h2><p class=mut>{e(' · '.join(disp_levels))}, left to right; open a {e(disp_levels[0])} to see its quotes.</p><div class=ds>{''.join(rows)}</div>")
+     unpl = rep["unplaced"].get(rep["levels"][0], [])
+     if unpl:
+-        body.append(f"<p class=mut>Not yet in a {e(rep['levels'][1] if len(rep['levels']) > 1 else 'group')}: {e(', '.join(n['id'] + ' ' + (n['label'] or '') for n in unpl))}</p>")
++        body.append(f"<p class=mut>Not yet in a {e(lname(rep['levels'][1]) if len(rep['levels']) > 1 else 'group')}: {e(', '.join(n['id'] + ' ' + (n['label'] or '') for n in unpl))}</p>")
+     body.append("<h2>Codebook</h2><ul>" + "".join(f"<li><b>{e(c['id'])} {e(c['label'])}</b> <span class=mut>{e(c['status'])}</span><br>{e(c['definition'] or '')}</li>" for c in rep["codebook"]) + "</ul>")
+     body.append("<h2>Memos</h2><ul>" + "".join(f"<li><b>{e(x['id'])}</b> <span class=mut>{e(x['kind'])} · {e(str(x['level']))} · {e(str(x['by']))} · {e(', '.join(x['about']))}</span><br>{e(x['text'])}</li>" for x in rep["memos"]) + "</ul>")
+     body.append("<h2>Decisions</h2><table><tr><th>#</th><th>Actor</th><th>Action</th><th>What</th><th>Reason</th></tr>"
+diff --git a/qls/session.py b/qls/session.py
+index cad0368..111d891 100644
+--- a/qls/session.py
++++ b/qls/session.py
+@@ -196,7 +196,9 @@ class Session:
+         src = self._source(r["sid"])
+         unit = next((u for u in src["units"] if u["id"] == r["u"]), {})
+         return {"id": qid, "source": r["sid"], "unit": r["u"], "start": r["a"], "end": r["b"],
+-                "text": src["text"][r["a"]:r["b"]], "question": unit.get("question")}
++                "text": src["text"][r["a"]:r["b"]], "question": unit.get("question"),
++                "source_type": src["meta"].get("source_type", unit.get("source_type", "interview")),
++                "role": unit.get("role", "informant")}
+ 
+     # ------------------------------------------------------------------ quotes
+ 
+@@ -230,13 +232,13 @@ class Session:
+                         break
+             if best is None:
+                 said_by_interviewer = any(locate(text, src["text"][u["start"]:u["end"]], QUOTE_THRESHOLD)
+-                                          for u in src["units"] if u["kind"] == "turn" and u["role"] != "informant")
++                                          for u in src["units"] if u["kind"] == "turn" and u["role"] not in ("informant", "observation"))
+                 short = text if len(text) <= 90 else text[:87] + "..."
+                 if said_by_interviewer:
+                     raise Refusal(f'"{short}" is the interviewer\'s, not the informant\'s. Nothing was saved.',
+-                                  "Only informants are quotable; quote their answer instead.")
++                                  "Only informants (or observation notes) are quotable; quote their answer instead.")
+                 raise Refusal(f'Quote not found in {sid}: "{short}". Nothing was saved.',
+-                              f"Copy the informant's exact words from the interview (read_source(\"{sid}\") shows it again). "
++                              f"Copy the exact words from {sid} (read_source(\"{sid}\") shows it again). "
+                               "Do not paraphrase or join sentences from different answers.")
+             unit, sp = best
+             a, b = unit["start"] + sp.start, unit["start"] + sp.end
+@@ -253,7 +255,9 @@ class Session:
+             queries.append(f"match $s isa source, has id {lit(sid)}; insert $q isa quote, has id {lit(qid)}, "
+                            f"has start-offset {a}, has end-offset {b}, has unit {lit(unit['id'])}; quoting (source: $s, quote: $q);")
+             info = {"id": qid}
+-        info.update(source=sid, unit=unit["id"], text=src["text"][a:b], match=match)
++        info.update(source=sid, unit=unit["id"], text=src["text"][a:b], match=match,
++                    source_type=src["meta"].get("source_type", unit.get("source_type", "interview")),
++                    role=unit.get("role", "informant"))
+         made[key] = info
+         return info
+ 
+@@ -310,16 +314,18 @@ class Session:
+         out = []
+         for sid, v in self.run["config"]["sources"].items():
+             s = self.L.source(sid, v)
+-            out.append({"id": sid, "title": s["title"], "segments": len(self._segments(s)), "chars": len(s["text"]),
++            out.append({"id": sid, "title": s["title"], "source_type": s["meta"].get("source_type", "interview"),
++                        "segments": len(self._segments(s)), "chars": len(s["text"]),
+                         "read_by": sorted(readers.get(sid, [])), "codes": len(codes.get(sid, ()))})
+         return out
+ 
+     def read_source(self, source: str, from_segment: int | None = None, to_segment: int | None = None) -> str:
+-        """The transcript, with informant answers marked [segment id]. Optionally a range of segment numbers."""
++        """The transcript (or observation notes), with quotable segments marked [segment id]."""
+         try:
+             src = self._source(source.split(":")[0])
+         except Refusal as r:
+             return r.payload["error"]
++        stype = src["meta"].get("source_type", "interview")
+         ranged = from_segment is not None or to_segment is not None
+         by_turn: dict[str, list] = {}
+         for u in self._segments(src):
+@@ -339,8 +345,10 @@ class Session:
+                     continue
+                 lines += pending
+                 pending = []
+-                lines.append(f"[{u['id']}] {u['speaker']}: {src['text'][u['start']:u['end']]}")
+-        return f"# {src['id']}: {src['title']}\n\n" + "\n\n".join(lines)
++                tag = " [Observation]" if u.get("role") == "observation" or stype == "observation" else ""
++                lines.append(f"[{u['id']}]{tag} {u['speaker']}: {src['text'][u['start']:u['end']]}")
++        kind_hdr = " (observation notes — researcher commentary, not participant speech)" if stype == "observation" else ""
++        return f"# {src['id']}: {src['title']}{kind_hdr}\n\n" + "\n\n".join(lines)
+ 
+     def begin(self, source: str) -> dict:
+         """Start work on one interview: returns the intent, the codebook, the interview and your notes on it.
+@@ -455,8 +463,10 @@ class Session:
+         for r in self._rows(f"match $c isa {self.m.code_type}, has id {lit(cid)}; $e isa evidence (claim: $c, quote: $q); $q has id $qid; "
+                             f"$e has reason $why; select $qid, $why;"):
+             info = self._quote_info(r["qid"])
+-            out.append({"quote": r["qid"], "source": info.get("source"), "text": info.get("text"), "reason": r["why"],
+-                        "question": info.get("question")})
++            out.append({"quote": r["qid"], "source": info.get("source"), "unit": info.get("unit"),
++                        "start": info.get("start"), "end": info.get("end"), "text": info.get("text"),
++                        "reason": r["why"], "question": info.get("question"),
++                        "source_type": info.get("source_type", "interview")})
+         return sorted(out, key=lambda x: _num(x["quote"]))
+ 
+     def codebook(self, include_proposals: bool = True) -> dict:
+diff --git a/qls/site.py b/qls/site.py
+index ac52510..56798ee 100644
+--- a/qls/site.py
++++ b/qls/site.py
+@@ -17,6 +17,7 @@ from collections import defaultdict
+ from importlib import resources
+ from pathlib import Path
+ 
++from .labels import DEFAULT_TYPE_NAMES, parse_level_names
+ from .project import Project
+ from .session import Session
+ 
+@@ -34,14 +35,10 @@ def _num(oid: str) -> tuple:
+     return (head, int(n)) if n.isdigit() else (oid, 0)
+ 
+ 
+-TYPE_NAMES = {   # display names; any other type is shown by its own name
+-    "concept": ("1st-order concept", "1st-order concepts"), "theme": ("2nd-order theme", "2nd-order themes"),
+-    "dimension": ("aggregate dimension", "aggregate dimensions"),
+-    "segment": ("coded segment", "coded segments"), "content-category": ("category", "categories"),
+-}
++TYPE_NAMES = DEFAULT_TYPE_NAMES
+ 
+ 
+-def collect(p: Project, run: str) -> dict:
++def collect(p: Project, run: str, paper_terms: bool = False, level_names: str | dict | None = None) -> dict:
+     s = Session(p, run, "reviewer:site")
+     r, m = s.run, s.m
+     srcs = {sid: p.ledger.source(sid, v) for sid, v in r["config"]["sources"].items()}
+@@ -68,7 +65,8 @@ def collect(p: Project, run: str) -> dict:
+     for e in ev:
+         src = srcs[e["sid"]]
+         objects[e["i"]]["quotes"].append({"id": e["qid"], "source": e["sid"], "unit": e["u"], "start": int(e["a"]), "end": int(e["b"]),
+-                                          "text": src["text"][int(e["a"]):int(e["b"])], "reason": e["r"]})
++                                          "text": src["text"][int(e["a"]):int(e["b"])], "reason": e["r"],
++                                          "source_type": src["meta"].get("source_type", "interview")})
+     for o in objects.values():
+         if o["type"] == code_t:
+             o["quotes"].sort(key=lambda q: (q["source"], q["start"]))
+@@ -164,17 +162,20 @@ def collect(p: Project, run: str) -> dict:
+         except Exception:
+             pass
+ 
++    cfg_labels = p.config.get("labels") or None
++    lbls = parse_level_names(level_names or cfg_labels, levels, paper_terms=paper_terms or bool(p.cfg("labels", "paper_terms", False)))
+     return {
+         "run": {"id": run, "parent": r["parent"], "fork_at": r["fork_at"], "created": r["created"], "status": r["status"],
+                 "method": r["method"], "method_hash": r["method_hash"], "stage": s.stage(), "note": r["config"].get("note")},
+         "intent": r["intent"],
+-        "sources": [{"id": sid, "title": src["title"], "chars": len(src["text"]), "text": src["text"],
++        "sources": [{"id": sid, "title": src["title"], "source_type": src["meta"].get("source_type", "interview"),
++                     "chars": len(src["text"]), "text": src["text"],
+                      "turns": [{"start": u["start"], "end": u["end"], "role": u["role"], "speaker": u["speaker"]}
+                                for u in src["units"] if u["kind"] == "turn"],
+                      "segments": sum(1 for u in src["units"] if u["kind"] == "segment")} for sid, src in sorted(srcs.items())],
+         "project": p.cfg("project", "name", p.root.name),
+         "method": {"name": m.name, "title": m.title, "code_type": code_t,
+-                   "levels": [{"type": x, "name": TYPE_NAMES.get(x, (x, x + "s"))[0], "plural": TYPE_NAMES.get(x, (x, x + "s"))[1]}
++                   "levels": [{"type": x, "name": lbls.get(x, (x, x + "s"))[0], "plural": lbls.get(x, (x, x + "s"))[1]}
+                               for x in levels]},
+         "objects": sorted(objects.values(), key=lambda o: (o["level"], _num(o["id"]))),
+         "memos": sorted(memos.values(), key=lambda x: _num(x["id"])),
+@@ -222,8 +223,9 @@ def redact(data: dict, names: list[str]) -> dict:
+     return walk(data)
+ 
+ 
+-def build(p: Project, run: str, keep_names: bool = False) -> str:
+-    data = collect(p, run)
++def build(p: Project, run: str, keep_names: bool = False, paper_terms: bool = False,
++          level_names: str | dict | None = None) -> str:
++    data = collect(p, run, paper_terms=paper_terms, level_names=level_names)
+     if not keep_names:
+         data = redact(data, names_in(p, run))
+     tpl = resources.files("qls").joinpath("site_template.html").read_text(encoding="utf-8")
+@@ -231,8 +233,9 @@ def build(p: Project, run: str, keep_names: bool = False) -> str:
+     return tpl.replace("__TITLE__", f"Gioia run {run}").replace("/*__DATA__*/null", blob)
+ 
+ 
+-def write(p: Project, run: str, out: str | Path, keep_names: bool = False) -> Path:
++def write(p: Project, run: str, out: str | Path, keep_names: bool = False, paper_terms: bool = False,
++          level_names: str | dict | None = None) -> Path:
+     out = Path(out)
+     out.parent.mkdir(parents=True, exist_ok=True)
+-    out.write_text(build(p, run, keep_names), encoding="utf-8")
++    out.write_text(build(p, run, keep_names, paper_terms=paper_terms, level_names=level_names), encoding="utf-8")
+     return out
